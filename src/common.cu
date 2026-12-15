@@ -12,6 +12,7 @@
 #include <limits>
 #include <string.h>
 #include <ctype.h>
+#include <atomic>
 #include <mutex>
 #include <condition_variable>
 #include <thread>
@@ -84,6 +85,27 @@ extern "C" char const* ncclGetLastError(ncclComm_t comm);
 
 int is_main_proc = 0;
 thread_local int is_main_thread = 0;
+
+#ifdef NCCL_TESTS_EXTENSION
+// The first failed NCCL call of this process, as "file:line what / last". 0 is empty, 1 is being
+// written and 2 is ready, so a reader never sees a half-written text.
+static char extNcclFailure[512];
+static std::atomic<int> extNcclFailureState(0);
+
+void extNoteNcclFailure(const char *file, int line, const char *what, const char *last) {
+  int empty = 0;
+  if (!extNcclFailureState.compare_exchange_strong(empty, 1)) return;
+  const bool hasLast = last && last[0];
+  snprintf(extNcclFailure, sizeof(extNcclFailure), "%s:%d %s%s%s", file, line, what ? what : "",
+           hasLast ? " / " : "", hasLast ? last : "");
+  extNcclFailureState.store(2);
+}
+
+// The kept text, or NCCL's last-error text when no NCCLCHECK failed.
+const char *extNcclFailureText() {
+  return extNcclFailureState.load() == 2 ? extNcclFailure : ncclGetLastError(NULL);
+}
+#endif
 static const char* programName = nullptr;
 
 // Command line parameter defaults
@@ -1549,8 +1571,8 @@ int main(int argc, char* argv[], char **envp) {
   testResult_t result = run();
 
   // A failed NCCL call returns from run() before writeErrors(), so the extension would
-  // finalize with a result code and no error text. Hand the text over here.
-  if (result == testNcclError) NCCL_TESTS_EXT(nccl_tests_ext_error(ncclGetLastError(NULL)));
+  // finalize with a result code and no error text. Hand over the text NCCLCHECK kept.
+  if (result == testNcclError) NCCL_TESTS_EXT(nccl_tests_ext_error(extNcclFailureText()));
 
   outputFileFinalize(output_file_type);
   // Every process finalizes, so an extension can act on each node.

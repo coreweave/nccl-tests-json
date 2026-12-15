@@ -22,10 +22,16 @@
 #define NCCL_TESTS_EXT(call)        do { if (is_main_thread) { call; } } while (0)
 // For hooks that run on every process, such as init, the run id exchange and finalize.
 #define NCCL_TESTS_EXT_ALWAYS(call) do { call; } while (0)
+// NCCLCHECK keeps the text of the first failed NCCL call, on any thread, for the error hook.
+// NCCL's own last-error text can be empty for a failed call. Defined in common.cu.
+void extNoteNcclFailure(const char *file, int line, const char *what, const char *last);
+const char *extNcclFailureText();
+#define NCCL_TESTS_EXT_NOTE_FAILURE(what, last) extNoteNcclFailure(__FILE__, __LINE__, what, last)
 #else
 #define NCCL_TESTS_EXT_ENABLED 0
 #define NCCL_TESTS_EXT(call)        do { } while (0)
 #define NCCL_TESTS_EXT_ALWAYS(call) do { } while (0)
+#define NCCL_TESTS_EXT_NOTE_FAILURE(what, last) do { } while (0)
 #endif
 
 #endif

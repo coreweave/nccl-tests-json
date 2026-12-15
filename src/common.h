@@ -22,6 +22,7 @@
 #include "nccl1_compat.h"
 #include "timer.h"
 #include "os.h"
+#include "ext_hooks.h"
 
 #if defined(NCCL_OS_LINUX) && NCCL_VERSION_CODE >= NCCL_VERSION(2,29,0)
 // Allow binaries built with newer headers to load older NCCL libraries when optional APIs are unused.
@@ -71,6 +72,7 @@ extern "C" char const* ncclGetLastError(ncclComm_t comm);
            hostname,__FILE__,__LINE__,              \
            ncclGetErrorString(res),                 \
            ncclGetLastError(NULL));                 \
+    NCCL_TESTS_EXT_NOTE_FAILURE(ncclGetErrorString(res), ncclGetLastError(NULL)); \
     return testNcclError;                           \
   }                                                 \
 } while(0)
@@ -83,6 +85,7 @@ extern "C" char const* ncclGetLastError(ncclComm_t comm);
     printf("%s: Test NCCL failure %s:%d '%s'\n",    \
          hostname,                                  \
         __FILE__,__LINE__,ncclGetErrorString(res)); \
+    NCCL_TESTS_EXT_NOTE_FAILURE(ncclGetErrorString(res), NULL); \
     return testNcclError;                           \
   }                                                 \
 } while(0)
