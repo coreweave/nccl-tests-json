@@ -762,21 +762,43 @@ static int getPciNumaNode(const char *pciBusId) {
     return node;
 }
 
-// Appends the CPUs in set as a compact list such as "0-71,144-215".
+// Writes the CPUs in set as a compact list such as "0-71,144-215". A list that does not fit
+// whole is written as "unknown", so a cut-off CPU number is never reported.
 static void cpuSetToList(const cpu_set_t *set, char *out, size_t len) {
     size_t used = 0;
     out[0] = '\0';
-    for (int cpu = 0; cpu < CPU_SETSIZE && used + 1 < len; cpu++) {
+    for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
         if (!CPU_ISSET(cpu, set)) continue;
         int last = cpu;
         while (last + 1 < CPU_SETSIZE && CPU_ISSET(last + 1, set)) last++;
         int w = (last == cpu) ? snprintf(out + used, len - used, "%s%d", used ? "," : "", cpu)
                               : snprintf(out + used, len - used, "%s%d-%d", used ? "," : "", cpu, last);
-        if (w < 0 || (size_t)w >= len - used) break;
+        if (w < 0 || (size_t)w >= len - used) { snprintf(out, len, "unknown"); return; }
         used += (size_t)w;
         cpu = last;
     }
     if (out[0] == '\0') snprintf(out, len, "unknown");
+}
+
+// True when a CPU of the mask is in the kernel's CPU list for the NUMA node.
+static bool nodeOverlapsMask(int node, const cpu_set_t *mask) {
+    char path[96];
+    snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/cpulist", node);
+    FILE *f = fopen(path, "r");
+    if (f == nullptr) return false;
+    char list[4096] = {0};
+    bool overlap = false;
+    if (fgets(list, sizeof(list), f) != nullptr) {
+        char *save = nullptr;
+        for (char *tok = strtok_r(list, ",\n", &save); tok && !overlap; tok = strtok_r(nullptr, ",\n", &save)) {
+            int a = -1, b = -1;
+            int got = sscanf(tok, "%d-%d", &a, &b);
+            if (got == 1) b = a;
+            for (int c = a; got >= 1 && c >= 0 && c <= b && c < CPU_SETSIZE; c++) if (CPU_ISSET(c, mask)) { overlap = true; break; }
+        }
+    }
+    fclose(f);
+    return overlap;
 }
 
 // CPU affinity of this process and the NUMA nodes those CPUs belong to.
@@ -789,28 +811,27 @@ static void getProcessPlacement(char *cpus, size_t cpusLen, char *nodes, size_t 
         return;
     }
     cpuSetToList(&mask, cpus, cpusLen);
+    // The kernel lists the NUMA nodes that exist, such as "0-1", and only those are checked.
+    // Without that list every possible node number is tried.
+    char online[4096] = {0};
+    FILE *f = fopen("/sys/devices/system/node/online", "r");
+    bool haveOnline = f != nullptr && fgets(online, sizeof(online), f) != nullptr
+                      && online[0] != '\0' && online[0] != '\n';
+    if (f != nullptr) fclose(f);
+    if (!haveOnline) snprintf(online, sizeof(online), "0-1023");
     size_t used = 0;
     nodes[0] = '\0';
-    for (int node = 0; node < 1024 && used + 1 < nodesLen; node++) {
-        char path[96];
-        snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/cpulist", node);
-        FILE *f = fopen(path, "r");
-        if (f == nullptr) continue;
-        char list[4096] = {0};
-        bool overlap = false;
-        if (fgets(list, sizeof(list), f) != nullptr) {
-            char *save = nullptr;
-            for (char *tok = strtok_r(list, ",\n", &save); tok && !overlap; tok = strtok_r(nullptr, ",\n", &save)) {
-                int a = -1, b = -1;
-                int got = sscanf(tok, "%d-%d", &a, &b);
-                if (got == 1) b = a;
-                for (int c = a; got >= 1 && c <= b && c < CPU_SETSIZE; c++) if (CPU_ISSET(c, &mask)) { overlap = true; break; }
-            }
-        }
-        fclose(f);
-        if (overlap) {
+    char *save = nullptr;
+    for (char *tok = strtok_r(online, ",\n", &save); tok; tok = strtok_r(nullptr, ",\n", &save)) {
+        int a = -1, b = -1;
+        int got = sscanf(tok, "%d-%d", &a, &b);
+        if (got == 1) b = a;
+        for (int node = a; got >= 1 && node >= 0 && node <= b && node < 1024; node++) {
+            if (!nodeOverlapsMask(node, &mask)) continue;
             int w = snprintf(nodes + used, nodesLen - used, "%s%d", used ? "," : "", node);
-            if (w > 0 && (size_t)w < nodesLen - used) used += (size_t)w;
+            // A list that does not fit whole is written as "unknown", never cut off.
+            if (w < 0 || (size_t)w >= nodesLen - used) { snprintf(nodes, nodesLen, "unknown"); return; }
+            used += (size_t)w;
         }
     }
     if (nodes[0] == '\0') snprintf(nodes, nodesLen, "unknown");
@@ -1347,8 +1368,12 @@ testResult_t writeDeviceReport(size_t *maxMem, int localRank, int proc, int tota
   // Gather all output in rank order to root (0)
   MPI_Gather(line, MAX_LINE, MPI_BYTE, lines, MAX_LINE, MPI_BYTE, 0, MPI_COMM_WORLD);
 #ifdef NCCL_TESTS_EXTENSION
-  char *extLines = (proc == 0) ? (char *)malloc(totalProcs*EXT_LINE) : NULL;
-  MPI_Gather(extLine, EXT_LINE, MPI_BYTE, extLines, EXT_LINE, MPI_BYTE, 0, MPI_COMM_WORLD);
+  // Rank 0 needs its receive buffer before the gather. Without it every process skips the
+  // gather together, and the extension gets the defaults for each device.
+  char *extLines = (proc == 0) ? (char *)malloc((size_t)totalProcs*EXT_LINE) : NULL;
+  int extLinesOk = (proc != 0 || extLines != NULL) ? 1 : 0;
+  MPI_Bcast(&extLinesOk, 1, MPI_INT, 0, MPI_COMM_WORLD);
+  if (extLinesOk) MPI_Gather(extLine, EXT_LINE, MPI_BYTE, extLines, EXT_LINE, MPI_BYTE, 0, MPI_COMM_WORLD);
 #endif
   if (proc == 0) {
     if(write_json) {
@@ -1367,12 +1392,13 @@ testResult_t writeDeviceReport(size_t *maxMem, int localRank, int proc, int tota
 #ifdef NCCL_TESTS_EXTENSION
         ExtProcessInfo extProc;
         ExtDeviceInfo extDev;
-        extParseProcess(extLines + EXT_LINE*p, &extProc);
+        const char *extEntries = extLines ? extLines + (size_t)EXT_LINE*p : nullptr;
+        extParseProcess(extEntries, &extProc);
 #endif
         while ((consumed = parseRankInfo(&rankinfo, cursor)) > 0) {
           if(write_json) jsonRankInfo(&rankinfo);
 #ifdef NCCL_TESTS_EXTENSION
-          extLookupDevice(extLines + EXT_LINE*p, rankinfo.device, &extDev);
+          extLookupDevice(extEntries, rankinfo.device, &extDev);
 #endif
           NCCL_TESTS_EXT(nccl_tests_ext_device(rankinfo.rank, rankinfo.group, rankinfo.pid, rankinfo.hostname,
                                                  rankinfo.device, rankinfo.device_hex, rankinfo.devinfo, rankinfo.gpuSerial,

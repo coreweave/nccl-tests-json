@@ -93,6 +93,16 @@ $(GIT_VERSION_FILE): FORCE
 	cmp -s "$@.tmp" "$@" || cp "$@.tmp" "$@"; \
 	rm -f "$@.tmp"
 
+# Records which extension the objects were built with, so setting, clearing or changing
+# EXT_DIR recompiles them. The stamp is rewritten only when its content changes.
+EXT_STAMP := $(BUILDDIR)/obj/ext_dir.stamp
+
+$(EXT_STAMP): FORCE
+	@mkdir -p "$(dir $@)"
+	@printf '%s\n' "$(abspath $(EXT_DIR))" > "$@.tmp"; \
+	cmp -s "$@.tmp" "$@" || cp "$@.tmp" "$@"; \
+	rm -f "$@.tmp"
+
 FORCE:
 
 TEST_VERIFIABLE_SRCDIR := ../verifiable
@@ -107,12 +117,12 @@ os.%:
 
 .PRECIOUS: ${DST_DIR}/%.o
 
-${DST_DIR}/%.o: %.cu common.h util.h ext_hooks.h $(EXT_HDRS) $(TEST_VERIFIABLE_HDRS)
+${DST_DIR}/%.o: %.cu common.h util.h ext_hooks.h $(EXT_HDRS) $(EXT_STAMP) $(TEST_VERIFIABLE_HDRS)
 	@printf "Compiling  %-35s > %s\n" $< $@
 	@mkdir -p ${DST_DIR}
 	$(NVCC) -o $@ $(NVCUFLAGS) -c $<
 
-${DST_DIR}/%$(NAME_SUFFIX).o: %.cu common.h util.h ext_hooks.h $(EXT_HDRS) $(TEST_VERIFIABLE_HDRS)
+${DST_DIR}/%$(NAME_SUFFIX).o: %.cu common.h util.h ext_hooks.h $(EXT_HDRS) $(EXT_STAMP) $(TEST_VERIFIABLE_HDRS)
 	@printf "Compiling  %-35s > %s\n" $< $@
 	@mkdir -p ${DST_DIR}
 	$(NVCC) -o $@ $(NVCUFLAGS) -c $<
