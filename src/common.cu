@@ -6,11 +6,13 @@
 
 #include "common.h"
 #include <algorithm>
+#include <limits.h>
 #include <cstdio>
 #include <type_traits>
 #include <limits>
 #include <string.h>
 #include <ctype.h>
+#include <atomic>
 #include <mutex>
 #include <condition_variable>
 #include <thread>
@@ -83,6 +85,27 @@ extern "C" char const* ncclGetLastError(ncclComm_t comm);
 
 int is_main_proc = 0;
 thread_local int is_main_thread = 0;
+
+#ifdef NCCL_TESTS_EXTENSION
+// The first failed NCCL call of this process, as "file:line what / last". 0 is empty, 1 is being
+// written and 2 is ready, so a reader never sees a half-written text.
+static char extNcclFailure[512];
+static std::atomic<int> extNcclFailureState(0);
+
+void extNoteNcclFailure(const char *file, int line, const char *what, const char *last) {
+  int empty = 0;
+  if (!extNcclFailureState.compare_exchange_strong(empty, 1)) return;
+  const bool hasLast = last && last[0];
+  snprintf(extNcclFailure, sizeof(extNcclFailure), "%s:%d %s%s%s", file, line, what ? what : "",
+           hasLast ? " / " : "", hasLast ? last : "");
+  extNcclFailureState.store(2);
+}
+
+// The kept text, or NCCL's last-error text when no NCCLCHECK failed.
+const char *extNcclFailureText() {
+  return extNcclFailureState.load() == 2 ? extNcclFailure : ncclGetLastError(NULL);
+}
+#endif
 static const char* programName = nullptr;
 
 // Command line parameter defaults
@@ -1007,6 +1030,7 @@ testResult_t threadInit(struct threadArgs* args) {
   is_main_thread = (is_main_proc && args->thread == 0) ? 1 : 0;
 
   jsonIdentifyWriter(is_main_thread);
+  NCCL_TESTS_EXT(nccl_tests_ext_identify_writer(1));  // guarded, so only the writer thread gets here
 
   // Capture GPU memory before initializing the NCCL communicators
   int64_t* initFreeGpuMem = (int64_t*)calloc(args->nGpus*3, sizeof(int64_t));
@@ -1532,6 +1556,12 @@ int main(int argc, char* argv[], char **envp) {
 
   const output_file_type_t output_file_type = classifyOutputFile(output_file);
   outputFileInit(output_file_type, output_file, argc, argv, envp);
+#ifdef NCCL_TESTS_EXTENSION
+  // The extension gets the same filtered environment as the JSON report.
+  char **extEnv = reportableEnv(envp);
+  static char *noEnv[] = { nullptr };
+  NCCL_TESTS_EXT_ALWAYS(nccl_tests_ext_init(argc, argv, extEnv ? extEnv : noEnv));
+#endif
 
   if(output_file) {
     free(output_file);
@@ -1540,7 +1570,18 @@ int main(int argc, char* argv[], char **envp) {
 
   testResult_t result = run();
 
+  // A failed NCCL call returns from run() before writeErrors(), so the extension would
+  // finalize with a result code and no error text. Hand over the text NCCLCHECK kept.
+  if (result == testNcclError) NCCL_TESTS_EXT(nccl_tests_ext_error(extNcclFailureText()));
+
   outputFileFinalize(output_file_type);
+  // Every process finalizes, so an extension can act on each node.
+  NCCL_TESTS_EXT_ALWAYS(nccl_tests_ext_finalize((int)result));
+#ifdef NCCL_TESTS_EXTENSION
+  // Freed only after finalize, so the extension can hold on to the
+  // environment it received at init for the whole run.
+  free(extEnv);
+#endif
 
   TESTCHECK(result);
 
@@ -1583,6 +1624,16 @@ testResult_t run() {
     if (p == proc) break;
     if (hostHashs[p] == hostHashs[proc]) localRank++;
   }
+#ifdef NCCL_TESTS_EXTENSION
+  // Rank 0 picks the run id and every process takes it, so per-node output joins the same run.
+  {
+    char extRunId[64] = {0};
+    if (proc == 0) nccl_tests_ext_run_id(extRunId, sizeof(extRunId));
+    MPI_Bcast(extRunId, sizeof(extRunId), MPI_CHAR, 0, MPI_COMM_WORLD);
+    extRunId[sizeof(extRunId) - 1] = '\0';
+    nccl_tests_ext_run_id_shared(extRunId);
+  }
+#endif
 
   char *splitMaskEnv = NULL;
   if (splitMaskEnv = getenv("NCCL_TESTS_SPLIT_MASK")) {
@@ -1618,6 +1669,7 @@ testResult_t run() {
   is_main_thread = is_main_proc = (proc == 0) ? 1 : 0;
 
   jsonIdentifyWriter(is_main_thread);
+  NCCL_TESTS_EXT(nccl_tests_ext_identify_writer(1));  // guarded, so only the writer thread gets here
 
   size_t maxMem = ~0;
   testResult_t report_result = writeDeviceReport(&maxMem, localRank, proc, totalProcs, color, hostname, programName);
@@ -1941,6 +1993,64 @@ testResult_t run() {
     writeMemInfo(memInfos, 3);
   }
   finalizeFooter();
+
+#ifdef NCCL_TESTS_EXTENSION
+  // Each process hands the extension's end-of-run text to rank 0, after the communicators
+  // are gone and while MPI is still up.
+  {
+    const char *extData = NULL;
+    size_t extLen = 0;
+    nccl_tests_ext_process_end(totalProcs, &extData, &extLen);
+    if (extData == NULL || extLen > (size_t)INT_MAX) extLen = 0;
+#ifdef MPI_SUPPORT
+    int myLen = (int)extLen;
+    int *extLens = NULL, *extDispls = NULL;
+    char *extAll = NULL;
+    // Rank 0 needs both arrays before any length is gathered. Without them every process
+    // skips the exchange together.
+    int extOk = 1;
+    if (proc == 0) {
+      extLens = (int *)calloc(totalProcs, sizeof(int));
+      extDispls = (int *)calloc(totalProcs, sizeof(int));
+      if (extLens == NULL || extDispls == NULL) extOk = 0;
+    }
+    MPI_Bcast(&extOk, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    long long extTotal = 0;
+    if (extOk) {
+      MPI_Gather(&myLen, 1, MPI_INT, extLens, 1, MPI_INT, 0, MPI_COMM_WORLD);
+      if (proc == 0) {
+        for (int p = 0; p < totalProcs; p++) {
+          extDispls[p] = (int)extTotal;
+          extTotal += extLens[p];
+        }
+        // A total past what one gather can address is dropped rather than overflowing.
+        if (extTotal > INT_MAX) { for (int p = 0; p < totalProcs; p++) extLens[p] = extDispls[p] = 0; extTotal = 0; }
+        extAll = (char *)malloc(extTotal > 0 ? (size_t)extTotal : 1);
+        // Without room on rank 0 nothing is gathered.
+        if (extAll == NULL) {
+          for (int p = 0; p < totalProcs; p++) extLens[p] = extDispls[p] = 0;
+          extTotal = 0;
+        }
+      }
+      int sendLen = myLen;
+      MPI_Bcast(&extTotal, 1, MPI_LONG_LONG, 0, MPI_COMM_WORLD);
+      if (extTotal == 0) sendLen = 0;
+      MPI_Gatherv(extData, sendLen, MPI_CHAR, extAll, extLens, extDispls, MPI_CHAR, 0, MPI_COMM_WORLD);
+    }
+    if (proc == 0) {
+      const char **ptrs = (const char **)calloc(totalProcs, sizeof(char *));
+      size_t *lens = (size_t *)calloc(totalProcs, sizeof(size_t));
+      if (extTotal > 0 && ptrs && lens) {
+        for (int p = 0; p < totalProcs; p++) { ptrs[p] = extAll + extDispls[p]; lens[p] = (size_t)extLens[p]; }
+        nccl_tests_ext_process_end_gathered(totalProcs, ptrs, lens);
+      }
+      free(ptrs); free(lens); free(extAll); free(extLens); free(extDispls);
+    }
+#else
+    nccl_tests_ext_process_end_gathered(1, &extData, &extLen);
+#endif
+  }
+#endif
 
 #ifdef MPI_SUPPORT
   MPI_Comm_free(&mpi_comm);
