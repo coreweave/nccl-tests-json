@@ -1548,6 +1548,10 @@ int main(int argc, char* argv[], char **envp) {
 
   testResult_t result = run();
 
+  // A failed NCCL call returns from run() before writeErrors(), so the extension would
+  // finalize with a result code and no error text. Hand the text over here.
+  if (result == testNcclError) NCCL_TESTS_EXT(nccl_tests_ext_error(ncclGetLastError(NULL)));
+
   outputFileFinalize(output_file_type);
   // Every process finalizes, so an extension can act on each node.
   NCCL_TESTS_EXT_ALWAYS(nccl_tests_ext_finalize((int)result));
@@ -1980,30 +1984,37 @@ testResult_t run() {
     int myLen = (int)extLen;
     int *extLens = NULL, *extDispls = NULL;
     char *extAll = NULL;
+    // Rank 0 needs both arrays before any length is gathered. Without them every process
+    // skips the exchange together.
+    int extOk = 1;
     if (proc == 0) {
       extLens = (int *)calloc(totalProcs, sizeof(int));
       extDispls = (int *)calloc(totalProcs, sizeof(int));
+      if (extLens == NULL || extDispls == NULL) extOk = 0;
     }
-    MPI_Gather(&myLen, 1, MPI_INT, extLens, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    MPI_Bcast(&extOk, 1, MPI_INT, 0, MPI_COMM_WORLD);
     long long extTotal = 0;
-    if (proc == 0) {
-      for (int p = 0; p < totalProcs; p++) {
-        extDispls[p] = (int)extTotal;
-        extTotal += extLens[p];
+    if (extOk) {
+      MPI_Gather(&myLen, 1, MPI_INT, extLens, 1, MPI_INT, 0, MPI_COMM_WORLD);
+      if (proc == 0) {
+        for (int p = 0; p < totalProcs; p++) {
+          extDispls[p] = (int)extTotal;
+          extTotal += extLens[p];
+        }
+        // A total past what one gather can address is dropped rather than overflowing.
+        if (extTotal > INT_MAX) { for (int p = 0; p < totalProcs; p++) extLens[p] = extDispls[p] = 0; extTotal = 0; }
+        extAll = (char *)malloc(extTotal > 0 ? (size_t)extTotal : 1);
+        // Without room on rank 0 nothing is gathered.
+        if (extAll == NULL) {
+          for (int p = 0; p < totalProcs; p++) extLens[p] = extDispls[p] = 0;
+          extTotal = 0;
+        }
       }
-      // A total past what one gather can address is dropped rather than overflowing.
-      if (extTotal > INT_MAX) { for (int p = 0; p < totalProcs; p++) extLens[p] = extDispls[p] = 0; extTotal = 0; }
-      extAll = (char *)malloc(extTotal > 0 ? (size_t)extTotal : 1);
-      // Without room on rank 0 nothing is gathered.
-      if (extAll == NULL || extLens == NULL || extDispls == NULL) {
-        if (extLens && extDispls) for (int p = 0; p < totalProcs; p++) extLens[p] = extDispls[p] = 0;
-        extTotal = 0;
-      }
+      int sendLen = myLen;
+      MPI_Bcast(&extTotal, 1, MPI_LONG_LONG, 0, MPI_COMM_WORLD);
+      if (extTotal == 0) sendLen = 0;
+      MPI_Gatherv(extData, sendLen, MPI_CHAR, extAll, extLens, extDispls, MPI_CHAR, 0, MPI_COMM_WORLD);
     }
-    int sendLen = myLen;
-    MPI_Bcast(&extTotal, 1, MPI_LONG_LONG, 0, MPI_COMM_WORLD);
-    if (extTotal == 0) sendLen = 0;
-    MPI_Gatherv(extData, sendLen, MPI_CHAR, extAll, extLens, extDispls, MPI_CHAR, 0, MPI_COMM_WORLD);
     if (proc == 0) {
       const char **ptrs = (const char **)calloc(totalProcs, sizeof(char *));
       size_t *lens = (size_t *)calloc(totalProcs, sizeof(size_t));

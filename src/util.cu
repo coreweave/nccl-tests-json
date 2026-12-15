@@ -739,6 +739,9 @@ static void jsonRankInfo(const rankInfo_t *ri) {
 #define NVML_DEVICE_VBIOS_VERSION_BUFFER_SIZE 32
 #endif
 #define EXT_FIELD_LEN 512
+// One process's extension records: the process record (up to about 1.6 KB) and one device
+// record per local GPU (up to about 140 bytes each).
+#define EXT_LINE 4096
 
 // NUMA node of the PCI device from sysfs, or -1 when the kernel does not report one.
 static int getPciNumaNode(const char *pciBusId) {
@@ -833,10 +836,13 @@ static void extParseProcess(const char *entries, ExtProcessInfo *out) {
     if (entries == nullptr || strncmp(entries, "P ", 2) != 0) return;
     char cpus[EXT_FIELD_LEN], nodes[64];
     int consumed = 0;
-    if (sscanf(entries, "P %511s %63s %n", cpus, nodes, &consumed) < 2) return;
+    // Stop right after the node token. A space before %n would also consume the newline of
+    // an empty local text, and the first device record would be read as that text.
+    if (sscanf(entries, "P %511s %63s%n", cpus, nodes, &consumed) < 2) return;
     snprintf(out->cpus, sizeof(out->cpus), "%s", cpus);
     snprintf(out->cpuNodes, sizeof(out->cpuNodes), "%s", nodes);
     const char *rest = entries + consumed;
+    if (*rest == ' ') rest++;
     size_t n = strcspn(rest, "\n");
     if (n >= sizeof(out->local)) n = sizeof(out->local) - 1;
     memcpy(out->local, rest, n);
@@ -1268,7 +1274,7 @@ testResult_t writeDeviceReport(size_t *maxMem, int localRank, int proc, int tota
   int available_devices;
   char gpuSerial[NVML_DEVICE_SERIAL_BUFFER_SIZE];
 #ifdef NCCL_TESTS_EXTENSION
-  char extLine[MAX_LINE];
+  char extLine[EXT_LINE];
   int extLen = 0;
   extLine[0] = '\0';
   {
@@ -1276,8 +1282,8 @@ testResult_t writeDeviceReport(size_t *maxMem, int localRank, int proc, int tota
     getProcessPlacement(cpus, sizeof(cpus), cpuNodes, sizeof(cpuNodes));
     NCCL_TESTS_EXT_ALWAYS(nccl_tests_ext_local_info(local, sizeof(local)));
     for (char *c = local; *c; c++) if (*c == '\n' || *c == '\r') *c = ' ';
-    extLen += snprintf(extLine, MAX_LINE, "P %s %s %s\n", cpus, cpuNodes, local);
-    if (extLen >= MAX_LINE) extLen = MAX_LINE - 1;
+    extLen += snprintf(extLine, EXT_LINE, "P %s %s %s\n", cpus, cpuNodes, local);
+    if (extLen >= EXT_LINE) extLen = EXT_LINE - 1;
   }
 #endif
   CUDACHECK(cudaGetDeviceCount(&available_devices));
@@ -1322,9 +1328,10 @@ testResult_t writeDeviceReport(size_t *maxMem, int localRank, int proc, int tota
       }
       for (char *c = gpuVbios; *c; c++) if (*c == ' ') *c = '_';
       int gpuNuma = pciBusId[0] != '\0' ? getPciNumaNode(pciBusId) : -1;
-      if (extLen < MAX_LINE) {
-        int w = snprintf(extLine+extLen, MAX_LINE-extLen, "D %d %s %s %d\n", cudaDev, gpuUuid, gpuVbios, gpuNuma);
-        extLen = (w > 0 && extLen + w < MAX_LINE) ? extLen + w : MAX_LINE - 1;
+      if (extLen < EXT_LINE) {
+        int w = snprintf(extLine+extLen, EXT_LINE-extLen, "D %d %s %s %d\n", cudaDev, gpuUuid, gpuVbios, gpuNuma);
+        // A record that does not fit whole is dropped, so a cut-off record is never parsed.
+        if (w > 0 && extLen + w < EXT_LINE) extLen += w; else extLine[extLen] = '\0';
       }
     }
 #endif
@@ -1340,8 +1347,8 @@ testResult_t writeDeviceReport(size_t *maxMem, int localRank, int proc, int tota
   // Gather all output in rank order to root (0)
   MPI_Gather(line, MAX_LINE, MPI_BYTE, lines, MAX_LINE, MPI_BYTE, 0, MPI_COMM_WORLD);
 #ifdef NCCL_TESTS_EXTENSION
-  char *extLines = (proc == 0) ? (char *)malloc(totalProcs*MAX_LINE) : NULL;
-  MPI_Gather(extLine, MAX_LINE, MPI_BYTE, extLines, MAX_LINE, MPI_BYTE, 0, MPI_COMM_WORLD);
+  char *extLines = (proc == 0) ? (char *)malloc(totalProcs*EXT_LINE) : NULL;
+  MPI_Gather(extLine, EXT_LINE, MPI_BYTE, extLines, EXT_LINE, MPI_BYTE, 0, MPI_COMM_WORLD);
 #endif
   if (proc == 0) {
     if(write_json) {
@@ -1360,12 +1367,12 @@ testResult_t writeDeviceReport(size_t *maxMem, int localRank, int proc, int tota
 #ifdef NCCL_TESTS_EXTENSION
         ExtProcessInfo extProc;
         ExtDeviceInfo extDev;
-        extParseProcess(extLines + MAX_LINE*p, &extProc);
+        extParseProcess(extLines + EXT_LINE*p, &extProc);
 #endif
         while ((consumed = parseRankInfo(&rankinfo, cursor)) > 0) {
           if(write_json) jsonRankInfo(&rankinfo);
 #ifdef NCCL_TESTS_EXTENSION
-          extLookupDevice(extLines + MAX_LINE*p, rankinfo.device, &extDev);
+          extLookupDevice(extLines + EXT_LINE*p, rankinfo.device, &extDev);
 #endif
           NCCL_TESTS_EXT(nccl_tests_ext_device(rankinfo.rank, rankinfo.group, rankinfo.pid, rankinfo.hostname,
                                                  rankinfo.device, rankinfo.device_hex, rankinfo.devinfo, rankinfo.gpuSerial,
